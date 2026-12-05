@@ -1,5 +1,6 @@
 package dev.voxy.feature;
 
+import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
@@ -8,6 +9,7 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
@@ -41,6 +43,21 @@ public final class CrystalFeature implements VoxyFeature {
     private long lastObsidianAttemptNs = 0;
     private BlockPos pendingObsidian = null; // block we tried to place, not yet confirmed
     private boolean skipObsidianThisTick = false;
+
+    private boolean internalUse = false; // true while WE call useItemOn
+
+    /**
+     * While the Obsidian slot is selected (between our placement and the switch back),
+     * vanilla's own held right-click must not place anything. Only our own clicks pass.
+     */
+    public void register() {
+        UseBlockCallback.EVENT.register((player, level, hand, hit) -> {
+            if (!level.isClientSide() || internalUse || !restoreNextTick) return InteractionResult.PASS;
+            Minecraft mc = Minecraft.getInstance();
+            if (player != mc.player || hand != InteractionHand.MAIN_HAND) return InteractionResult.PASS;
+            return InteractionResult.FAIL;
+        });
+    }
 
     @Override
     public void tick(Minecraft mc) {
@@ -114,8 +131,7 @@ public final class CrystalFeature implements VoxyFeature {
         AABB space = new AABB(above).expandTowards(0, 1, 0);
         if (!mc.level.getEntities((Entity) null, space, e -> true).isEmpty()) return;
 
-        InteractionResult result = mc.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, hit);
-        if (result.consumesAction()) player.swing(InteractionHand.MAIN_HAND);
+        use(mc, player, hit);
         crystalCooldownTicks = CRYSTAL_ACTION_DELAY_TICKS;
     }
 
@@ -148,10 +164,20 @@ public final class CrystalFeature implements VoxyFeature {
         inv.setSelectedSlot(obsidianSlot);
 
         // useItemOn syncs the new slot to the server first, then sends the place packet.
-        InteractionResult result = mc.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, hit);
-        if (result.consumesAction()) player.swing(InteractionHand.MAIN_HAND);
+        use(mc, player, hit);
 
         restoreNextTick = true; // switch back next tick (visible), then place the crystal at once
+    }
+
+    /** Our own click through the normal interaction method (allowed past the guard above). */
+    private void use(Minecraft mc, LocalPlayer player, BlockHitResult hit) {
+        internalUse = true;
+        try {
+            InteractionResult result = mc.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, hit);
+            if (result.consumesAction()) player.swing(InteractionHand.MAIN_HAND);
+        } finally {
+            internalUse = false;
+        }
     }
 
     private static boolean isCrystalBase(Level level, BlockPos pos) {
