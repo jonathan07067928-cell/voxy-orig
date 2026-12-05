@@ -33,10 +33,13 @@ import net.minecraft.world.phys.HitResult;
  */
 public final class CrystalFeature implements VoxyFeature {
     private static final long OBSIDIAN_COOLDOWN_NS = 500_000_000L; // exactly 500ms
+
+    /** Minimum ticks between two attacks (2 ticks = at most 10 per second). Raise to slow down. */
+    private static final int ATTACK_DELAY_TICKS = 2;
+    /** Minimum ticks between two crystal placements (2 ticks = at most 10 per second). */
+    private static final int PLACE_DELAY_TICKS = 2;
     /** After placing a crystal, wait this many ticks for it to appear before trying that block again. */
     private static final int CRYSTAL_RETRY_TICKS = 4;
-    /** Don't hit the same crystal again until its removal had time to arrive. */
-    private static final int ATTACK_RETRY_TICKS = 2;
 
     private long tickCounter = 0;
 
@@ -52,8 +55,8 @@ public final class CrystalFeature implements VoxyFeature {
     // Crystal tracking
     private BlockPos pendingCrystalBase = null;
     private long pendingCrystalUntilTick = 0;
-    private int lastAttackedId = -1;
     private long lastAttackTick = -100;
+    private long lastPlaceTick = -100;
 
     private boolean internalUse = false; // true while WE call useItemOn
 
@@ -116,6 +119,7 @@ public final class CrystalFeature implements VoxyFeature {
             player.getInventory().setSelectedSlot(savedSlot); // synced by vanilla before the next interaction
         }
         savedSlot = -1;
+        lastPlaceTick = -100; // the crystal right after a fresh obsidian is not delayed
         // The crosshair may not have updated onto the new block yet: no new obsidian until it has.
         noObsidianThroughTick = blockObsidianThroughTick;
     }
@@ -164,15 +168,14 @@ public final class CrystalFeature implements VoxyFeature {
         if (hit == null) return;
 
         if (hit instanceof EntityHitResult entityHit) {
-            // Crosshair on a crystal that sits on obsidian/bedrock -> break it right away.
+            // Crosshair on a crystal that sits on obsidian/bedrock -> break it (paced).
             if (entityHit.getEntity() instanceof EndCrystal crystal
                     && isCrystalBase(mc.level, crystal.blockPosition().below())
-                    && !(crystal.getId() == lastAttackedId && tickCounter - lastAttackTick < ATTACK_RETRY_TICKS)) {
+                    && tickCounter - lastAttackTick >= ATTACK_DELAY_TICKS) {
                 mc.gameMode.attack(player, crystal);
                 player.swing(InteractionHand.MAIN_HAND);
-                lastAttackedId = crystal.getId();
                 lastAttackTick = tickCounter;
-                pendingCrystalBase = null; // this crystal is gone soon: allow the next one at once
+                pendingCrystalBase = null; // this crystal is gone soon: allow the next one
             }
             return;
         }
@@ -188,6 +191,9 @@ public final class CrystalFeature implements VoxyFeature {
     }
 
     private void placeCrystal(Minecraft mc, LocalPlayer player, BlockHitResult hit, BlockPos base) {
+        // Keep a steady gap between placements.
+        if (tickCounter - lastPlaceTick < PLACE_DELAY_TICKS) return;
+
         // Already placed one here and still waiting for it to show up: don't spam the server.
         if (pendingCrystalBase != null && pendingCrystalBase.equals(base)
                 && tickCounter < pendingCrystalUntilTick) return;
@@ -198,6 +204,7 @@ public final class CrystalFeature implements VoxyFeature {
         if (!mc.level.getEntities((Entity) null, space, e -> true).isEmpty()) return;
 
         use(mc, player, hit);
+        lastPlaceTick = tickCounter;
         pendingCrystalBase = base.immutable();
         pendingCrystalUntilTick = tickCounter + CRYSTAL_RETRY_TICKS;
     }
