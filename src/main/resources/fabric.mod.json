@@ -4,6 +4,7 @@
   "version": "${version}",
   "name": "Voxy",
   "description": "Lightweight client-side utility mod. Currently: Crystal feature.",
+  "icon": "assets/voxy/icon.png",
   "authors": ["You"],
   "license": "MIT",
   "environment": "client",
