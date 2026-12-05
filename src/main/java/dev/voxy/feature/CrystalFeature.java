@@ -19,18 +19,23 @@ import net.minecraft.world.phys.HitResult;
 
 /**
  * Holding End Crystal + holding right-click:
- *  - crosshair on obsidian/bedrock  -> break crystal in front / place crystal (one action per tick)
- *  - crosshair on another block     -> place obsidian (500ms cooldown), visibly switching slots
+ *  - crosshair on obsidian/bedrock  -> break crystal in front / place crystal
+ *    (at normal Minecraft speed: one action every 4 ticks, like vanilla right-click repeat)
+ *  - crosshair on another block     -> place obsidian (500ms cooldown), visibly switching slots,
+ *    then the crystal is placed right away on the next tick after switching back.
  *
  * Everything is derived fresh from the crosshair each tick; no target is ever cached.
  * All actions go through the normal MultiPlayerGameMode interaction methods (real packets).
  */
 public final class CrystalFeature implements VoxyFeature {
     private static final long OBSIDIAN_COOLDOWN_MS = 500;
+    /** Vanilla repeats a held right-click every 4 ticks, so we use the same spacing. */
+    private static final int CRYSTAL_ACTION_DELAY_TICKS = 4;
 
     private boolean restoreNextTick = false;
     private int savedSlot = -1;
     private long lastObsidianAttemptMs = 0;
+    private int crystalCooldownTicks = 0;
 
     @Override
     public void tick(Minecraft mc) {
@@ -41,14 +46,17 @@ public final class CrystalFeature implements VoxyFeature {
         }
         Inventory inv = player.getInventory();
 
+        if (crystalCooldownTicks > 0) crystalCooldownTicks--;
+
         // Step 2 of obsidian placement: visibly switch back to the crystals (always, even if key released).
+        // Then continue below in the same tick so the crystal is placed immediately.
         if (restoreNextTick) {
             restoreNextTick = false;
             if (savedSlot >= 0 && savedSlot <= 8) {
-                inv.setSelectedSlot(savedSlot); // synced by vanilla on the next interaction/tick
+                inv.setSelectedSlot(savedSlot); // synced by vanilla before the next interaction
             }
             savedSlot = -1;
-            return;
+            crystalCooldownTicks = 0; // allow the instant crystal after obsidian
         }
 
         if (mc.screen != null || player.isSpectator() || !mc.options.keyUse.isDown()) return;
@@ -58,11 +66,13 @@ public final class CrystalFeature implements VoxyFeature {
         if (hit == null) return;
 
         if (hit instanceof EntityHitResult entityHit) {
-            // Crosshair on a crystal that sits on obsidian/bedrock -> break it.
-            if (entityHit.getEntity() instanceof EndCrystal crystal
+            // Crosshair on a crystal that sits on obsidian/bedrock -> break it (normal speed).
+            if (crystalCooldownTicks == 0
+                    && entityHit.getEntity() instanceof EndCrystal crystal
                     && isCrystalBase(mc.level, crystal.blockPosition().below())) {
                 mc.gameMode.attack(player, crystal);
                 player.swing(InteractionHand.MAIN_HAND);
+                crystalCooldownTicks = CRYSTAL_ACTION_DELAY_TICKS;
             }
             return;
         }
@@ -71,7 +81,9 @@ public final class CrystalFeature implements VoxyFeature {
 
         BlockPos pos = blockHit.getBlockPos();
         if (isCrystalBase(mc.level, pos)) {
-            placeCrystal(mc, player, blockHit, pos);
+            if (crystalCooldownTicks == 0) {
+                placeCrystal(mc, player, blockHit, pos);
+            }
         } else {
             placeObsidian(mc, player, inv, blockHit, pos);
         }
@@ -85,6 +97,7 @@ public final class CrystalFeature implements VoxyFeature {
 
         InteractionResult result = mc.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, hit);
         if (result.consumesAction()) player.swing(InteractionHand.MAIN_HAND);
+        crystalCooldownTicks = CRYSTAL_ACTION_DELAY_TICKS;
     }
 
     private void placeObsidian(Minecraft mc, LocalPlayer player, Inventory inv, BlockHitResult hit, BlockPos clicked) {
@@ -108,7 +121,7 @@ public final class CrystalFeature implements VoxyFeature {
         InteractionResult result = mc.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, hit);
         if (result.consumesAction()) player.swing(InteractionHand.MAIN_HAND);
 
-        restoreNextTick = true; // switch back next tick so the swap is visible
+        restoreNextTick = true; // switch back next tick (visible), then place the crystal at once
     }
 
     private static boolean isCrystalBase(Level level, BlockPos pos) {
