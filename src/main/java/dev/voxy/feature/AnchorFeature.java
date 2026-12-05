@@ -1,5 +1,6 @@
 package dev.voxy.feature;
 
+import dev.voxy.Voxy;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
 import net.fabricmc.fabric.api.event.player.UseBlockCallback;
@@ -44,6 +45,11 @@ public final class AnchorFeature implements VoxyFeature {
         return pending;
     }
 
+    /** Turned off with NumLock: forget any running sequence at once. */
+    public void stop() {
+        reset();
+    }
+
     /** Hooks the click (no second anchor on an existing one) and the frame hook for the detonation. */
     public void register() {
         UseBlockCallback.EVENT.register((player, level, hand, hit) -> onUseBlock(player, level, hand, hit));
@@ -52,11 +58,13 @@ public final class AnchorFeature implements VoxyFeature {
                 VanillaHudElements.CHAT,
                 Identifier.fromNamespaceAndPath("voxy", "anchor_detonate"),
                 (graphics, tickCounter) -> {
+                    if (!Voxy.isEnabled()) return;
                     if (detonatePending) detonate(Minecraft.getInstance());
                 });
     }
 
     private InteractionResult onUseBlock(Player player, Level level, InteractionHand hand, BlockHitResult hit) {
+        if (!Voxy.isEnabled()) return InteractionResult.PASS;
         if (!level.isClientSide()) return InteractionResult.PASS;
         Minecraft mc = Minecraft.getInstance();
         LocalPlayer self = mc.player;
