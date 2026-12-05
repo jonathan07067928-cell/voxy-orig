@@ -1,14 +1,11 @@
 package dev.voxy.feature;
 
 import dev.voxy.Voxy;
-import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
-import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
 import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.fabricmc.fabric.api.event.player.UseEntityCallback;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
-import net.minecraft.resources.Identifier;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.Entity;
@@ -29,20 +26,20 @@ import java.lang.reflect.Field;
  * Holding End Crystal + holding right-click:
  *  - crosshair on obsidian/bedrock  -> break crystal in front / place crystal
  *  - crosshair on another block     -> place obsidian (500ms cooldown), visibly switching slots,
- *    then switch back and place the crystal on the very next rendered frame.
+ *    then on the next tick switch back and place the crystal.
  *
  * Everything is derived fresh from the crosshair each tick; no target is ever cached.
- * All actions go through the normal MultiPlayerGameMode interaction methods (real packets).
+ * All packets are sent from inside the game tick, through the normal MultiPlayerGameMode methods.
  * Vanilla's own held right-click is held back while this module acts, so the server never
  * receives a vanilla click and a mod click for the same action.
  */
 public final class CrystalFeature implements VoxyFeature {
     private static final long OBSIDIAN_COOLDOWN_NS = 500_000_000L; // exactly 500ms
 
-    /** Minimum ticks between two attacks (2 ticks = at most 10 per second). Raise to slow down. */
-    private static final int ATTACK_DELAY_TICKS = 4;
-    /** Minimum ticks between two crystal placements (2 ticks = at most 10 per second). */
-    private static final int PLACE_DELAY_TICKS = 4;
+    /** Minimum ticks between two attacks. Raise to slow down. */
+    private static final int ATTACK_DELAY_TICKS = 2;
+    /** Minimum ticks between two crystal placements. Raise to slow down. */
+    private static final int PLACE_DELAY_TICKS = 2;
     /** After placing a crystal, wait this many ticks for it to appear before trying that block again. */
     private static final int CRYSTAL_RETRY_TICKS = 4;
     /** Normal block reach (squared); placements aimed further than this are skipped. */
@@ -76,7 +73,6 @@ public final class CrystalFeature implements VoxyFeature {
      *  - between our obsidian placement and the switch back (Obsidian slot selected)
      *  - on a crystal, or on obsidian/bedrock, while holding End Crystals
      * Only our own clicks (marked internalUse) pass.
-     * The frame hook switches back and places the crystal right after the Obsidian slot was drawn.
      */
     public void register() {
         UseBlockCallback.EVENT.register((player, level, hand, hit) -> {
@@ -100,11 +96,6 @@ public final class CrystalFeature implements VoxyFeature {
             }
             return InteractionResult.PASS;
         });
-
-        HudElementRegistry.attachElementBefore(
-                VanillaHudElements.CHAT,
-                Identifier.fromNamespaceAndPath("voxy", "crystal_restore"),
-                (graphics, tickCounterDelta) -> onFrame(Minecraft.getInstance()));
     }
 
     /** Turned off with NumLock: put the hotbar back if we were mid-switch and forget everything. */
@@ -117,37 +108,6 @@ public final class CrystalFeature implements VoxyFeature {
         pendingObsidian = null;
         pendingCrystalBase = null;
         hasObsidianAttempt = false;
-    }
-
-    /** Runs once per rendered frame (after the hotbar was drawn). */
-    private void onFrame(Minecraft mc) {
-        if (!Voxy.isEnabled() || !restoreNextTick) return;
-        LocalPlayer player = mc.player;
-        if (player == null || mc.level == null || mc.gameMode == null) return;
-
-        // The Obsidian slot has now been drawn: switch back (visible) ...
-        finishObsidian(player, tickCounter + 1);
-
-        // ... and place the crystal right away on the freshly placed obsidian.
-        if (mc.screen != null || player.isSpectator() || !mc.options.keyUse.isDown()) return;
-        Inventory inv = player.getInventory();
-        if (!inv.getItem(inv.getSelectedSlot()).is(Items.END_CRYSTAL)) return;
-        if (mc.hitResult instanceof BlockHitResult blockHit
-                && blockHit.getType() == HitResult.Type.BLOCK
-                && isCrystalBase(mc.level, blockHit.getBlockPos())) {
-            placeCrystal(mc, player, blockHit, blockHit.getBlockPos());
-        }
-    }
-
-    private void finishObsidian(LocalPlayer player, long blockObsidianThroughTick) {
-        restoreNextTick = false;
-        if (savedSlot >= 0 && savedSlot <= 8) {
-            player.getInventory().setSelectedSlot(savedSlot); // synced by vanilla before the next interaction
-        }
-        savedSlot = -1;
-        lastPlaceTick = -100; // the crystal right after a fresh obsidian is not delayed
-        // The crosshair may not have updated onto the new block yet: no new obsidian until it has.
-        noObsidianThroughTick = blockObsidianThroughTick;
     }
 
     @Override
@@ -181,10 +141,17 @@ public final class CrystalFeature implements VoxyFeature {
             }
         }
 
-        // Fallback if no frame was drawn since the obsidian was placed: switch back now (visible),
-        // then continue below so the crystal is placed in this same tick.
+        // Step 2 of obsidian placement: the Obsidian slot was visible for the frames since last tick.
+        // Switch back to the crystals now, then continue below to place the crystal this same tick.
         if (restoreNextTick) {
-            finishObsidian(player, tickCounter);
+            restoreNextTick = false;
+            if (savedSlot >= 0 && savedSlot <= 8) {
+                inv.setSelectedSlot(savedSlot); // synced by vanilla before the next interaction
+            }
+            savedSlot = -1;
+            lastPlaceTick = -100; // the crystal right after a fresh obsidian is not delayed
+            // The crosshair may not have updated onto the new block yet: no new obsidian this tick.
+            noObsidianThroughTick = tickCounter;
         }
 
         if (mc.screen != null || player.isSpectator() || !mc.options.keyUse.isDown()) return;
@@ -275,7 +242,7 @@ public final class CrystalFeature implements VoxyFeature {
         // useItemOn syncs the new slot to the server first, then sends the place packet.
         use(mc, player, hit);
 
-        restoreNextTick = true; // switch back on the next drawn frame (visible), then place the crystal
+        restoreNextTick = true; // next tick: switch back (the Obsidian slot is drawn until then)
     }
 
     /** Our own click through the normal interaction method (allowed past the guards above). */
