@@ -14,6 +14,7 @@ public final class Voxy implements ClientModInitializer {
 
     @Override
     public void onInitializeClient() {
+        crystal.register();
         anchor.register();
         ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
     }
