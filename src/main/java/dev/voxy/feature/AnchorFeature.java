@@ -1,10 +1,12 @@
 package dev.voxy.feature;
 
-import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
 import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.resources.Identifier;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.player.Inventory;
@@ -46,9 +48,12 @@ public final class AnchorFeature implements VoxyFeature {
     public void register() {
         UseBlockCallback.EVENT.register((player, level, hand, hit) -> onUseBlock(player, level, hand, hit));
         // Runs after the hotbar was drawn this frame, so the Glowstone slot has been rendered.
-        HudRenderCallback.EVENT.register((graphics, delta) -> {
-            if (detonatePending) detonate(Minecraft.getInstance());
-        });
+        HudElementRegistry.attachElementBefore(
+                VanillaHudElements.CHAT,
+                Identifier.fromNamespaceAndPath("voxy", "anchor_detonate"),
+                (graphics, tickCounter) -> {
+                    if (detonatePending) detonate(Minecraft.getInstance());
+                });
     }
 
     private InteractionResult onUseBlock(Player player, Level level, InteractionHand hand, BlockHitResult hit) {
