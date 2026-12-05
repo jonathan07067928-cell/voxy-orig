@@ -24,10 +24,11 @@ import java.lang.reflect.Field;
 
 /**
  * Holding End Crystal + holding right-click:
- *  - crosshair on obsidian/bedrock  -> break crystal in front / place crystal
+ *  - crosshair on obsidian/bedrock  -> place crystal
  *  - crosshair on another block     -> place obsidian (500ms cooldown), visibly switching slots,
  *    then on the next tick switch back and place the crystal.
  *
+ * Breaking crystals is NOT automated: it is your own left-click, handled by vanilla.
  * Everything is derived fresh from the crosshair each tick; no target is ever cached.
  * All packets are sent from inside the game tick, through the normal MultiPlayerGameMode methods.
  * Vanilla's own held right-click is held back while this module acts, so the server never
@@ -36,8 +37,6 @@ import java.lang.reflect.Field;
 public final class CrystalFeature implements VoxyFeature {
     private static final long OBSIDIAN_COOLDOWN_NS = 500_000_000L; // exactly 500ms
 
-    /** Minimum ticks between two attacks. Raise to slow down. */
-    private static final int ATTACK_DELAY_TICKS = 2;
     /** Minimum ticks between two crystal placements. Raise to slow down. */
     private static final int PLACE_DELAY_TICKS = 2;
     /** After placing a crystal, wait this many ticks for it to appear before trying that block again. */
@@ -59,7 +58,6 @@ public final class CrystalFeature implements VoxyFeature {
     // Crystal tracking
     private BlockPos pendingCrystalBase = null;
     private long pendingCrystalUntilTick = 0;
-    private long lastAttackTick = -100;
     private long lastPlaceTick = -100;
 
     private boolean internalUse = false; // true while WE call useItemOn
@@ -72,7 +70,7 @@ public final class CrystalFeature implements VoxyFeature {
      * Vanilla's own right-click is cancelled whenever this module is the one acting:
      *  - between our obsidian placement and the switch back (Obsidian slot selected)
      *  - on a crystal, or on obsidian/bedrock, while holding End Crystals
-     * Only our own clicks (marked internalUse) pass.
+     * Only our own clicks (marked internalUse) pass. Left-click (attack) is never touched.
      */
     public void register() {
         UseBlockCallback.EVENT.register((player, level, hand, hit) -> {
@@ -163,18 +161,8 @@ public final class CrystalFeature implements VoxyFeature {
         HitResult hit = mc.hitResult;
         if (hit == null) return;
 
-        if (hit instanceof EntityHitResult entityHit) {
-            // Crosshair on a crystal that sits on obsidian/bedrock -> break it (paced).
-            if (entityHit.getEntity() instanceof EndCrystal crystal
-                    && isCrystalBase(mc.level, crystal.blockPosition().below())
-                    && tickCounter - lastAttackTick >= ATTACK_DELAY_TICKS) {
-                mc.gameMode.attack(player, crystal);
-                player.swing(InteractionHand.MAIN_HAND);
-                lastAttackTick = tickCounter;
-                pendingCrystalBase = null; // this crystal is gone soon: allow the next one
-            }
-            return;
-        }
+        // Crosshair on a crystal: nothing to do. Breaking it is your own left-click.
+        if (hit instanceof EntityHitResult) return;
 
         if (hit.getType() != HitResult.Type.BLOCK || !(hit instanceof BlockHitResult blockHit)) return;
 
