@@ -6,13 +6,25 @@ import dev.voxy.feature.HoverTotemFeature;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.client.Minecraft;
+import org.lwjgl.glfw.GLFW;
+
+import java.lang.reflect.Method;
 
 public final class Voxy implements ClientModInitializer {
     public static final String MOD_ID = "voxy";
 
+    /** Master switch, toggled silently with NumLock. Every module checks this. */
+    private static volatile boolean enabled = true;
+
+    public static boolean isEnabled() {
+        return enabled;
+    }
+
     private final CrystalFeature crystal = new CrystalFeature();
     private final AnchorFeature anchor = new AnchorFeature();
     private final HoverTotemFeature hoverTotem = new HoverTotemFeature();
+
+    private boolean numLockWasDown = false;
 
     @Override
     public void onInitializeClient() {
@@ -22,11 +34,49 @@ public final class Voxy implements ClientModInitializer {
     }
 
     private void onTick(Minecraft mc) {
+        pollToggle(mc);
+        if (!enabled) return; // everything is stopped while disabled
+
         hoverTotem.tick(mc); // only does anything while your inventory screen is open
         anchor.tick(mc);
         // Crystal never runs while an Anchor sequence is in progress.
         if (!anchor.isBusy()) {
             crystal.tick(mc);
         }
+    }
+
+    /** NumLock press (not hold) flips the master switch. No messages of any kind. */
+    private void pollToggle(Minecraft mc) {
+        long window = windowHandle(mc);
+        if (window == 0L) return;
+
+        boolean down = GLFW.glfwGetKey(window, GLFW.GLFW_KEY_NUM_LOCK) == GLFW.GLFW_PRESS;
+        if (down && !numLockWasDown) {
+            enabled = !enabled;
+            if (!enabled) {
+                crystal.stop(mc);
+                anchor.stop();
+            }
+        }
+        numLockWasDown = down;
+    }
+
+    private static long windowHandle(Minecraft mc) {
+        long current = GLFW.glfwGetCurrentContext();
+        if (current != 0L) return current;
+        try {
+            Object window = mc.getWindow();
+            for (String name : new String[] {"handle", "getWindow"}) {
+                try {
+                    Method m = window.getClass().getMethod(name);
+                    if (m.getReturnType() == long.class) return (long) m.invoke(window);
+                } catch (NoSuchMethodException ignored) {
+                    // try next name
+                }
+            }
+        } catch (ReflectiveOperationException ignored) {
+            // fall through
+        }
+        return 0L;
     }
 }
