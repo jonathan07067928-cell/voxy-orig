@@ -12,6 +12,7 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
@@ -20,11 +21,13 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 
 /**
- * Right-click (once per press) while holding a Respawn Anchor:
- *  1. (only if no anchor at the target) the normal vanilla click places the anchor
- *  2. same tick: switch to Glowstone and charge it once
- *  3. next rendered frame (so the Glowstone slot is actually seen): switch to hotbar slot 9
- *     and detonate it (slot 9 stays selected)
+ * Right-click (once per press) on a Respawn Anchor, whatever item you hold:
+ *  - charge 0: switch to Glowstone and charge it once, then (next rendered frame) switch to
+ *    hotbar slot 9 and detonate it
+ *  - already charged: skip charging, switch to hotbar slot 9 and detonate right away
+ * Holding a Respawn Anchor with no anchor at the target still places one first (vanilla click),
+ * then runs the same sequence. Slot 9 stays selected afterward.
+ * Never starts while eating, drinking, blocking, holding End Crystals, or sneaking.
  * Every switch is a real selected-slot change, synced by vanilla right before the use packet.
  * All actions use normal MultiPlayerGameMode interactions (real packets).
  */
@@ -35,7 +38,7 @@ public final class AnchorFeature implements VoxyFeature {
     private boolean detonatePending = false;  // charge done, waiting to detonate
     private BlockPos targetPos = null;
     private BlockHitResult targetHit = null;
-    private int glowstoneSlot = -1;
+    private int glowstoneSlot = -1;           // -1 = anchor already charged, no charging needed
 
     private boolean downLastTick = false;
     private boolean latched = false;      // true until right-click is released
@@ -50,7 +53,7 @@ public final class AnchorFeature implements VoxyFeature {
         reset();
     }
 
-    /** Hooks the click (no second anchor on an existing one) and the frame hook for the detonation. */
+    /** Hooks the click and the frame hook for the detonation. */
     public void register() {
         UseBlockCallback.EVENT.register((player, level, hand, hit) -> onUseBlock(player, level, hand, hit));
         // Runs after the hotbar was drawn this frame, so the Glowstone slot has been rendered.
@@ -73,30 +76,44 @@ public final class AnchorFeature implements VoxyFeature {
         }
         if (pending) return InteractionResult.FAIL; // sequence running: block other clicks
 
-        // Only a fresh press, holding an anchor, nothing else going on.
+        // Only a fresh press, nothing else going on.
         if (downLastTick || latched) return InteractionResult.PASS;
-        if (!self.getMainHandItem().is(Items.RESPAWN_ANCHOR)) return InteractionResult.PASS;
         if (mc.screen != null || self.isSpectator() || self.isUsingItem()) return InteractionResult.PASS;
 
+        ItemStack held = self.getMainHandItem();
+        boolean holdingAnchor = held.is(Items.RESPAWN_ANCHOR);
         Inventory inv = self.getInventory();
-        int gs = findGlowstoneSlot(inv);
-        boolean itemsOk = gs >= 0
-                && !inv.getItem(DETONATE_SLOT).is(Items.GLOWSTONE)
-                && !self.isShiftKeyDown();
+        boolean slot9Free = !inv.getItem(DETONATE_SLOT).is(Items.GLOWSTONE);
 
         BlockPos clicked = hit.getBlockPos();
         BlockState clickedState = level.getBlockState(clicked);
 
+        // --- Anchor already placed: works with any item in hand. ---
         if (clickedState.is(Blocks.RESPAWN_ANCHOR)) {
-            // Anchor already there: never place another one.
-            if (itemsOk && clickedState.getValue(RespawnAnchorBlock.CHARGE) < 4) {
-                begin(gs, clicked, hit);
+            // With an anchor in hand, still never place a second one next to it.
+            InteractionResult fallback = holdingAnchor ? InteractionResult.FAIL : InteractionResult.PASS;
+
+            // Don't touch eating / drinking / blocking / crystal use / sneaking.
+            if (held.is(Items.END_CRYSTAL) || usesItem(held) || usesItem(self.getOffhandItem())
+                    || self.isShiftKeyDown() || !slot9Free) {
+                return fallback;
             }
-            return InteractionResult.FAIL;
+
+            if (clickedState.getValue(RespawnAnchorBlock.CHARGE) == 0) {
+                int gs = findGlowstoneSlot(inv);
+                if (gs < 0) return fallback; // nothing to charge with
+                begin(gs, clicked, hit);
+            } else {
+                begin(-1, clicked, hit); // already charged: detonate only
+            }
+            return InteractionResult.FAIL; // our sequence replaces the vanilla click
         }
 
-        // No anchor yet: let the normal click place it, then charge in this same tick.
-        if (!itemsOk) return InteractionResult.PASS;
+        // --- No anchor yet: only when holding one (place it, then charge and detonate). ---
+        if (!holdingAnchor || usesItem(self.getOffhandItem())) return InteractionResult.PASS;
+        int gs = findGlowstoneSlot(inv);
+        if (gs < 0 || !slot9Free || self.isShiftKeyDown()) return InteractionResult.PASS;
+
         BlockPos placePos = clickedState.canBeReplaced() ? clicked : clicked.relative(hit.getDirection());
         if (!level.getBlockState(placePos).canBeReplaced()) return InteractionResult.PASS;
 
@@ -131,7 +148,11 @@ public final class AnchorFeature implements VoxyFeature {
         if (detonatePending) {
             detonate(mc); // fallback: the frame hook did not run (e.g. HUD hidden)
         } else if (pending) {
-            charge(mc, player);
+            if (glowstoneSlot < 0) {
+                detonate(mc); // already charged: no charging step
+            } else {
+                charge(mc, player);
+            }
         }
         downLastTick = down;
     }
@@ -154,12 +175,13 @@ public final class AnchorFeature implements VoxyFeature {
         detonatePending = true; // detonation happens on the next rendered frame
     }
 
-    /** Step 2 (next frame): select slot 9 and detonate. Slot 9 stays selected. */
+    /** Step 2: select slot 9 and detonate. Slot 9 stays selected. */
     private void detonate(Minecraft mc) {
         LocalPlayer player = mc.player;
         if (player == null || mc.level == null || mc.gameMode == null
-                || mc.screen != null || player.isSpectator()
-                || !mc.level.getBlockState(targetPos).is(Blocks.RESPAWN_ANCHOR)) {
+                || mc.screen != null || player.isSpectator() || player.isUsingItem()
+                || !mc.level.getBlockState(targetPos).is(Blocks.RESPAWN_ANCHOR)
+                || player.getInventory().getItem(DETONATE_SLOT).is(Items.GLOWSTONE)) {
             reset();
             return;
         }
@@ -177,6 +199,11 @@ public final class AnchorFeature implements VoxyFeature {
         } finally {
             internalUse = false;
         }
+    }
+
+    /** True for items you hold-to-use: food, drinks, shields, bows, etc. */
+    private static boolean usesItem(ItemStack stack) {
+        return !stack.isEmpty() && !stack.getUseAnimation().name().equals("NONE");
     }
 
     private int findGlowstoneSlot(Inventory inv) {
