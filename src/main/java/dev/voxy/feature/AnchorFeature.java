@@ -20,20 +20,18 @@ import net.minecraft.world.phys.HitResult;
  * Right-click (once per press) while holding a Respawn Anchor:
  *  1. (only if no anchor at the target) the normal vanilla click places the anchor
  *  2. switch to Glowstone and charge it once
- *  3. switch to hotbar slot 9 and detonate it
- *  4. switch back to the Anchor slot
- * One step per tick so every hotbar switch is visible. All actions use normal
- * MultiPlayerGameMode interactions (real packets) aimed at the real crosshair target.
+ *  3. switch to hotbar slot 9 and detonate it (slot 9 stays selected)
+ * Charge and detonate happen in the same tick. All actions use normal
+ * MultiPlayerGameMode interactions (real packets, sent in order) aimed at the real crosshair target.
  */
 public final class AnchorFeature implements VoxyFeature {
     private static final int DETONATE_SLOT = 8; // hotbar slot 9
 
-    private enum Stage { IDLE, CHARGE, DETONATE, RESTORE }
+    private enum Stage { IDLE, RUN }
 
     private Stage stage = Stage.IDLE;
     private BlockPos targetPos = null;
     private boolean waitForPlacement = false;
-    private int savedSlot = -1;
     private int glowstoneSlot = -1;
 
     private boolean downLastTick = false;
@@ -75,7 +73,7 @@ public final class AnchorFeature implements VoxyFeature {
         if (clickedState.is(Blocks.RESPAWN_ANCHOR)) {
             // Anchor already there: never place another one.
             if (itemsOk && clickedState.getValue(RespawnAnchorBlock.CHARGE) < 4) {
-                begin(self, inv, gs, clicked, false);
+                begin(gs, clicked, false);
             }
             return InteractionResult.FAIL;
         }
@@ -84,15 +82,14 @@ public final class AnchorFeature implements VoxyFeature {
         if (!itemsOk) return InteractionResult.PASS;
         BlockPos placePos = clickedState.canBeReplaced() ? clicked : clicked.relative(hit.getDirection());
         if (!level.getBlockState(placePos).canBeReplaced()) return InteractionResult.PASS;
-        begin(self, inv, gs, placePos, true);
+        begin(gs, placePos, true);
         return InteractionResult.PASS;
     }
 
-    private void begin(LocalPlayer player, Inventory inv, int glowSlot, BlockPos pos, boolean placing) {
-        stage = Stage.CHARGE;
+    private void begin(int glowSlot, BlockPos pos, boolean placing) {
+        stage = Stage.RUN;
         targetPos = pos;
         waitForPlacement = placing;
-        savedSlot = inv.getSelectedSlot();
         glowstoneSlot = glowSlot;
         latched = true;
     }
@@ -110,21 +107,15 @@ public final class AnchorFeature implements VoxyFeature {
         }
 
         if (!down) latched = false;
-        if (stage != Stage.IDLE) runStage(mc, player);
+        if (stage != Stage.IDLE) run(mc, player);
         downLastTick = down;
     }
 
-    private void runStage(Minecraft mc, LocalPlayer player) {
+    private void run(Minecraft mc, LocalPlayer player) {
         Inventory inv = player.getInventory();
 
-        if (stage == Stage.RESTORE) {
-            restoreSlot(inv);
-            reset();
-            return;
-        }
-
         if (mc.screen != null || player.isUsingItem() || player.isSpectator()) {
-            abort(inv);
+            reset();
             return;
         }
 
@@ -136,30 +127,22 @@ public final class AnchorFeature implements VoxyFeature {
         }
 
         BlockHitResult hit = anchorHit(mc);
-        if (hit == null) { // looked away or anchor gone
-            abort(inv);
+        if (hit == null // looked away or anchor gone
+                || !inv.getItem(glowstoneSlot).is(Items.GLOWSTONE)
+                || inv.getItem(DETONATE_SLOT).is(Items.GLOWSTONE)) {
+            reset();
             return;
         }
-        BlockState state = mc.level.getBlockState(targetPos);
 
-        if (stage == Stage.CHARGE) {
-            if (state.getValue(RespawnAnchorBlock.CHARGE) >= 4
-                    || !inv.getItem(glowstoneSlot).is(Items.GLOWSTONE)) {
-                abort(inv);
-                return;
-            }
-            inv.setSelectedSlot(glowstoneSlot);
-            use(mc, player, hit);
-            stage = Stage.DETONATE;
-        } else if (stage == Stage.DETONATE) {
-            if (inv.getItem(DETONATE_SLOT).is(Items.GLOWSTONE)) {
-                abort(inv);
-                return;
-            }
-            inv.setSelectedSlot(DETONATE_SLOT);
-            use(mc, player, hit);
-            stage = Stage.RESTORE;
-        }
+        // Charge with exactly 1 Glowstone (the slot packet is sent right before the use packet).
+        inv.setSelectedSlot(glowstoneSlot);
+        use(mc, player, hit);
+
+        // Switch to slot 9 and detonate. Slot 9 stays selected afterward.
+        inv.setSelectedSlot(DETONATE_SLOT);
+        use(mc, player, hit);
+
+        reset();
     }
 
     /** The real crosshair target, only if it is still the anchor we started with. */
@@ -191,20 +174,10 @@ public final class AnchorFeature implements VoxyFeature {
         return -1;
     }
 
-    private void restoreSlot(Inventory inv) {
-        if (savedSlot >= 0 && savedSlot <= 8) inv.setSelectedSlot(savedSlot);
-    }
-
-    private void abort(Inventory inv) {
-        restoreSlot(inv);
-        reset();
-    }
-
     private void reset() {
         stage = Stage.IDLE;
         targetPos = null;
         waitForPlacement = false;
-        savedSlot = -1;
         glowstoneSlot = -1;
     }
 }
