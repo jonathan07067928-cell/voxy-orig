@@ -1,13 +1,10 @@
 package dev.voxy.feature;
 
 import dev.voxy.Voxy;
-import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
-import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
 import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
-import net.minecraft.resources.Identifier;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.player.Inventory;
@@ -19,25 +16,33 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.RespawnAnchorBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 
 /**
  * Right-click (once per press) on a Respawn Anchor, whatever item you hold:
- *  - charge 0: switch to Glowstone and charge it once, then (next rendered frame) switch to
+ *  - charge 0: switch to Glowstone and charge it once; on the next tick switch to
  *    hotbar slot 9 and detonate it
- *  - already charged: skip charging, switch to hotbar slot 9 and detonate right away
+ *  - already charged: skip charging, switch to hotbar slot 9 and detonate
  * Holding a Respawn Anchor with no anchor at the target still places one first (vanilla click),
- * then runs the same sequence. Slot 9 stays selected afterward.
+ * then waits for your crosshair to be on the new anchor and runs the same sequence.
+ * Slot 9 stays selected afterward.
+ *
+ * Every click is sent with the REAL crosshair hit of that moment. Nothing is saved from an
+ * earlier tick and no click is constructed: if you are not looking at the anchor, nothing is sent.
  * Never starts while eating, drinking, blocking, holding End Crystals, or sneaking.
- * Every switch is a real selected-slot change, synced by vanilla right before the use packet.
- * All actions use normal MultiPlayerGameMode interactions (real packets).
+ * All packets are sent from inside the game tick, through the normal MultiPlayerGameMode methods.
  */
 public final class AnchorFeature implements VoxyFeature {
     private static final int DETONATE_SLOT = 8; // hotbar slot 9
+    private static final double REACH_SQR = 4.5 * 4.5;
+    /** Ticks to wait for the crosshair to land on a freshly placed anchor. */
+    private static final int PLACE_WAIT_TICKS = 3;
 
     private boolean pending = false;          // sequence running
     private boolean detonatePending = false;  // charge done, waiting to detonate
+    private boolean placing = false;          // we let vanilla place the anchor, waiting to see it
+    private int waited = 0;
     private BlockPos targetPos = null;
-    private BlockHitResult targetHit = null;
     private int glowstoneSlot = -1;           // -1 = anchor already charged, no charging needed
 
     private boolean downLastTick = false;
@@ -53,17 +58,9 @@ public final class AnchorFeature implements VoxyFeature {
         reset();
     }
 
-    /** Hooks the click and the frame hook for the detonation. */
+    /** Hooks the click. */
     public void register() {
         UseBlockCallback.EVENT.register((player, level, hand, hit) -> onUseBlock(player, level, hand, hit));
-        // Runs after the hotbar was drawn this frame, so the Glowstone slot has been rendered.
-        HudElementRegistry.attachElementBefore(
-                VanillaHudElements.CHAT,
-                Identifier.fromNamespaceAndPath("voxy", "anchor_detonate"),
-                (graphics, tickCounter) -> {
-                    if (!Voxy.isEnabled()) return;
-                    if (detonatePending) detonate(Minecraft.getInstance());
-                });
     }
 
     private InteractionResult onUseBlock(Player player, Level level, InteractionHand hand, BlockHitResult hit) {
@@ -102,9 +99,9 @@ public final class AnchorFeature implements VoxyFeature {
             if (clickedState.getValue(RespawnAnchorBlock.CHARGE) == 0) {
                 int gs = findGlowstoneSlot(inv);
                 if (gs < 0) return fallback; // nothing to charge with
-                begin(gs, clicked, hit);
+                begin(gs, clicked, false);
             } else {
-                begin(-1, clicked, hit); // already charged: detonate only
+                begin(-1, clicked, false); // already charged: detonate only
             }
             return InteractionResult.FAIL; // our sequence replaces the vanilla click
         }
@@ -117,16 +114,17 @@ public final class AnchorFeature implements VoxyFeature {
         BlockPos placePos = clickedState.canBeReplaced() ? clicked : clicked.relative(hit.getDirection());
         if (!level.getBlockState(placePos).canBeReplaced()) return InteractionResult.PASS;
 
-        // Same face point and direction the crosshair will hit on the new anchor.
-        begin(gs, placePos, new BlockHitResult(hit.getLocation(), hit.getDirection(), placePos, false));
+        // Vanilla places the anchor with the normal click; we continue once it exists.
+        begin(gs, placePos, true);
         return InteractionResult.PASS;
     }
 
-    private void begin(int glowSlot, BlockPos pos, BlockHitResult hit) {
+    private void begin(int glowSlot, BlockPos pos, boolean placingFirst) {
         pending = true;
         detonatePending = false;
-        targetPos = pos;
-        targetHit = hit;
+        placing = placingFirst;
+        waited = 0;
+        targetPos = pos.immutable();
         glowstoneSlot = glowSlot;
         latched = true;
     }
@@ -146,10 +144,10 @@ public final class AnchorFeature implements VoxyFeature {
         if (!down) latched = false;
 
         if (detonatePending) {
-            detonate(mc); // fallback: the frame hook did not run (e.g. HUD hidden)
+            detonate(mc, player); // second step, one tick after the charge
         } else if (pending) {
             if (glowstoneSlot < 0) {
-                detonate(mc); // already charged: no charging step
+                detonate(mc, player); // already charged: no charging step
             } else {
                 charge(mc, player);
             }
@@ -157,38 +155,62 @@ public final class AnchorFeature implements VoxyFeature {
         downLastTick = down;
     }
 
-    /** Step 1 (click tick): visibly select Glowstone and charge the anchor once. */
+    /** Step 1: visibly select Glowstone and charge the anchor once, using the real crosshair hit. */
     private void charge(Minecraft mc, LocalPlayer player) {
         Inventory inv = player.getInventory();
 
         if (mc.screen != null || player.isUsingItem() || player.isSpectator()
-                || !mc.level.getBlockState(targetPos).is(Blocks.RESPAWN_ANCHOR)
                 || !inv.getItem(glowstoneSlot).is(Items.GLOWSTONE)
                 || inv.getItem(DETONATE_SLOT).is(Items.GLOWSTONE)) {
             reset();
             return;
         }
 
+        BlockHitResult hit = anchorHit(mc, player);
+        if (hit == null) {
+            // Freshly placed anchor: give the crosshair a few ticks to land on it. Otherwise stop.
+            if (placing && ++waited <= PLACE_WAIT_TICKS) return;
+            reset();
+            return;
+        }
+        placing = false;
+
         // The slot packet is sent right before the use packet.
         inv.setSelectedSlot(glowstoneSlot);
-        use(mc, player, targetHit);
-        detonatePending = true; // detonation happens on the next rendered frame
+        use(mc, player, hit);
+        detonatePending = true; // detonation happens on the next tick (the Glowstone slot is drawn until then)
     }
 
-    /** Step 2: select slot 9 and detonate. Slot 9 stays selected. */
-    private void detonate(Minecraft mc) {
-        LocalPlayer player = mc.player;
-        if (player == null || mc.level == null || mc.gameMode == null
-                || mc.screen != null || player.isSpectator() || player.isUsingItem()
-                || !mc.level.getBlockState(targetPos).is(Blocks.RESPAWN_ANCHOR)
+    /** Step 2: select slot 9 and detonate, using the real crosshair hit. Slot 9 stays selected. */
+    private void detonate(Minecraft mc, LocalPlayer player) {
+        if (mc.screen != null || player.isSpectator() || player.isUsingItem()
                 || player.getInventory().getItem(DETONATE_SLOT).is(Items.GLOWSTONE)) {
             reset();
             return;
         }
 
+        BlockHitResult hit = anchorHit(mc, player);
+        if (hit == null) { // looked away or anchor gone: nothing is sent
+            reset();
+            return;
+        }
+
         player.getInventory().setSelectedSlot(DETONATE_SLOT);
-        use(mc, player, targetHit);
+        use(mc, player, hit);
         reset();
+    }
+
+    /** The real crosshair hit, only if it is on our anchor right now and within reach. */
+    private BlockHitResult anchorHit(Minecraft mc, LocalPlayer player) {
+        if (targetPos == null || mc.level == null) return null;
+        if (mc.hitResult instanceof BlockHitResult hit
+                && hit.getType() == HitResult.Type.BLOCK
+                && hit.getBlockPos().equals(targetPos)
+                && mc.level.getBlockState(targetPos).is(Blocks.RESPAWN_ANCHOR)
+                && player.getEyePosition().distanceToSqr(hit.getLocation()) <= REACH_SQR) {
+            return hit;
+        }
+        return null;
     }
 
     private void use(Minecraft mc, LocalPlayer player, BlockHitResult hit) {
@@ -216,8 +238,9 @@ public final class AnchorFeature implements VoxyFeature {
     private void reset() {
         pending = false;
         detonatePending = false;
+        placing = false;
+        waited = 0;
         targetPos = null;
-        targetHit = null;
         glowstoneSlot = -1;
     }
 }
