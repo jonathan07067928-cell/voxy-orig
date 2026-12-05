@@ -1,131 +1,183 @@
 package dev.voxy.feature;
 
+import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
-import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.RespawnAnchorBlock;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
-import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.HitResult;
 
 /**
- * Holding End Crystal + holding right-click:
- *  - crosshair on obsidian/bedrock  -> break crystal in front / place crystal
- *    (at normal Minecraft speed: one action every 4 ticks, like vanilla right-click repeat)
- *  - crosshair on another block     -> place obsidian (500ms cooldown), visibly switching slots,
- *    then the crystal is placed right away on the next tick after switching back.
- *
- * Everything is derived fresh from the crosshair each tick; no target is ever cached.
- * All actions go through the normal MultiPlayerGameMode interaction methods (real packets).
+ * Right-click (once per press) while holding a Respawn Anchor:
+ *  1. (only if no anchor at the target) the normal vanilla click places the anchor
+ *  2. switch to Glowstone and charge it once
+ *  3. switch to hotbar slot 9 and detonate it (slot 9 stays selected)
+ * Charge and detonate happen in the same tick. All actions use normal
+ * MultiPlayerGameMode interactions (real packets, sent in order) aimed at the real crosshair target.
  */
-public final class CrystalFeature implements VoxyFeature {
-    private static final long OBSIDIAN_COOLDOWN_MS = 500;
-    /** Vanilla repeats a held right-click every 4 ticks, so we use the same spacing. */
-    private static final int CRYSTAL_ACTION_DELAY_TICKS = 4;
+public final class AnchorFeature implements VoxyFeature {
+    private static final int DETONATE_SLOT = 8; // hotbar slot 9
 
-    private boolean restoreNextTick = false;
-    private int savedSlot = -1;
-    private long lastObsidianAttemptMs = 0;
-    private int crystalCooldownTicks = 0;
+    private enum Stage { IDLE, RUN }
+
+    private Stage stage = Stage.IDLE;
+    private BlockPos targetPos = null;
+    private boolean waitForPlacement = false;
+    private int glowstoneSlot = -1;
+
+    private boolean downLastTick = false;
+    private boolean latched = false;      // true until right-click is released
+    private boolean internalUse = false;  // true while WE call useItemOn
+
+    public boolean isBusy() {
+        return stage != Stage.IDLE;
+    }
+
+    /** Hooks the click so an existing anchor never gets a second anchor placed next to it. */
+    public void register() {
+        UseBlockCallback.EVENT.register((player, level, hand, hit) -> onUseBlock(player, level, hand, hit));
+    }
+
+    private InteractionResult onUseBlock(Player player, Level level, InteractionHand hand, BlockHitResult hit) {
+        if (!level.isClientSide()) return InteractionResult.PASS;
+        Minecraft mc = Minecraft.getInstance();
+        LocalPlayer self = mc.player;
+        if (self == null || player != self || hand != InteractionHand.MAIN_HAND || internalUse) {
+            return InteractionResult.PASS;
+        }
+        if (stage != Stage.IDLE) return InteractionResult.FAIL; // sequence running: block other clicks
+
+        // Only a fresh press, holding an anchor, nothing else going on.
+        if (downLastTick || latched) return InteractionResult.PASS;
+        if (!self.getMainHandItem().is(Items.RESPAWN_ANCHOR)) return InteractionResult.PASS;
+        if (mc.screen != null || self.isSpectator() || self.isUsingItem()) return InteractionResult.PASS;
+
+        Inventory inv = self.getInventory();
+        int gs = findGlowstoneSlot(inv);
+        boolean itemsOk = gs >= 0
+                && !inv.getItem(DETONATE_SLOT).is(Items.GLOWSTONE)
+                && !self.isShiftKeyDown();
+
+        BlockPos clicked = hit.getBlockPos();
+        BlockState clickedState = level.getBlockState(clicked);
+
+        if (clickedState.is(Blocks.RESPAWN_ANCHOR)) {
+            // Anchor already there: never place another one.
+            if (itemsOk && clickedState.getValue(RespawnAnchorBlock.CHARGE) < 4) {
+                begin(gs, clicked, false);
+            }
+            return InteractionResult.FAIL;
+        }
+
+        // No anchor yet: let the normal click place it, then continue next tick.
+        if (!itemsOk) return InteractionResult.PASS;
+        BlockPos placePos = clickedState.canBeReplaced() ? clicked : clicked.relative(hit.getDirection());
+        if (!level.getBlockState(placePos).canBeReplaced()) return InteractionResult.PASS;
+        begin(gs, placePos, true);
+        return InteractionResult.PASS;
+    }
+
+    private void begin(int glowSlot, BlockPos pos, boolean placing) {
+        stage = Stage.RUN;
+        targetPos = pos;
+        waitForPlacement = placing;
+        glowstoneSlot = glowSlot;
+        latched = true;
+    }
 
     @Override
     public void tick(Minecraft mc) {
         LocalPlayer player = mc.player;
+        boolean down = mc.options.keyUse.isDown();
+
         if (player == null || mc.level == null || mc.gameMode == null) {
-            restoreNextTick = false;
+            reset();
+            latched = false;
+            downLastTick = down;
             return;
         }
+
+        if (!down) latched = false;
+        if (stage != Stage.IDLE) run(mc, player);
+        downLastTick = down;
+    }
+
+    private void run(Minecraft mc, LocalPlayer player) {
         Inventory inv = player.getInventory();
 
-        if (crystalCooldownTicks > 0) crystalCooldownTicks--;
-
-        // Step 2 of obsidian placement: visibly switch back to the crystals (always, even if key released).
-        // Then continue below in the same tick so the crystal is placed immediately.
-        if (restoreNextTick) {
-            restoreNextTick = false;
-            if (savedSlot >= 0 && savedSlot <= 8) {
-                inv.setSelectedSlot(savedSlot); // synced by vanilla before the next interaction
-            }
-            savedSlot = -1;
-            crystalCooldownTicks = 0; // allow the instant crystal after obsidian
-        }
-
-        if (mc.screen != null || player.isSpectator() || !mc.options.keyUse.isDown()) return;
-        if (!inv.getItem(inv.getSelectedSlot()).is(Items.END_CRYSTAL)) return;
-
-        HitResult hit = mc.hitResult;
-        if (hit == null) return;
-
-        if (hit instanceof EntityHitResult entityHit) {
-            // Crosshair on a crystal that sits on obsidian/bedrock -> break it (normal speed).
-            if (crystalCooldownTicks == 0
-                    && entityHit.getEntity() instanceof EndCrystal crystal
-                    && isCrystalBase(mc.level, crystal.blockPosition().below())) {
-                mc.gameMode.attack(player, crystal);
-                player.swing(InteractionHand.MAIN_HAND);
-                crystalCooldownTicks = CRYSTAL_ACTION_DELAY_TICKS;
-            }
+        if (mc.screen != null || player.isUsingItem() || player.isSpectator()) {
+            reset();
             return;
         }
 
-        if (hit.getType() != HitResult.Type.BLOCK || !(hit instanceof BlockHitResult blockHit)) return;
+        // Anchor was placed by the normal click this tick; the crosshair updates next tick.
+        if (waitForPlacement) {
+            waitForPlacement = false;
+            if (!mc.level.getBlockState(targetPos).is(Blocks.RESPAWN_ANCHOR)) reset();
+            return;
+        }
 
-        BlockPos pos = blockHit.getBlockPos();
-        if (isCrystalBase(mc.level, pos)) {
-            if (crystalCooldownTicks == 0) {
-                placeCrystal(mc, player, blockHit, pos);
-            }
-        } else {
-            placeObsidian(mc, player, inv, blockHit, pos);
+        BlockHitResult hit = anchorHit(mc);
+        if (hit == null // looked away or anchor gone
+                || !inv.getItem(glowstoneSlot).is(Items.GLOWSTONE)
+                || inv.getItem(DETONATE_SLOT).is(Items.GLOWSTONE)) {
+            reset();
+            return;
+        }
+
+        // Charge with exactly 1 Glowstone (the slot packet is sent right before the use packet).
+        inv.setSelectedSlot(glowstoneSlot);
+        use(mc, player, hit);
+
+        // Switch to slot 9 and detonate. Slot 9 stays selected afterward.
+        inv.setSelectedSlot(DETONATE_SLOT);
+        use(mc, player, hit);
+
+        reset();
+    }
+
+    /** The real crosshair target, only if it is still the anchor we started with. */
+    private BlockHitResult anchorHit(Minecraft mc) {
+        HitResult hit = mc.hitResult;
+        if (hit instanceof BlockHitResult blockHit
+                && blockHit.getType() == HitResult.Type.BLOCK
+                && blockHit.getBlockPos().equals(targetPos)
+                && mc.level.getBlockState(targetPos).is(Blocks.RESPAWN_ANCHOR)) {
+            return blockHit;
+        }
+        return null;
+    }
+
+    private void use(Minecraft mc, LocalPlayer player, BlockHitResult hit) {
+        internalUse = true;
+        try {
+            InteractionResult result = mc.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, hit);
+            if (result.consumesAction()) player.swing(InteractionHand.MAIN_HAND);
+        } finally {
+            internalUse = false;
         }
     }
 
-    private void placeCrystal(Minecraft mc, LocalPlayer player, BlockHitResult hit, BlockPos base) {
-        BlockPos above = base.above();
-        if (!mc.level.getBlockState(above).isAir()) return;
-        AABB space = new AABB(above).expandTowards(0, 1, 0);
-        if (!mc.level.getEntities((Entity) null, space, e -> true).isEmpty()) return;
-
-        InteractionResult result = mc.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, hit);
-        if (result.consumesAction()) player.swing(InteractionHand.MAIN_HAND);
-        crystalCooldownTicks = CRYSTAL_ACTION_DELAY_TICKS;
-    }
-
-    private void placeObsidian(Minecraft mc, LocalPlayer player, Inventory inv, BlockHitResult hit, BlockPos clicked) {
-        long now = System.currentTimeMillis();
-        if (now - lastObsidianAttemptMs < OBSIDIAN_COOLDOWN_MS) return;
-
-        BlockPos target = clicked.relative(hit.getDirection());
-        if (!mc.level.getBlockState(target).canBeReplaced()) return;
-
-        int obsidianSlot = -1;
-        for (int i = 0; i < 9; i++) {
-            if (inv.getItem(i).is(Items.OBSIDIAN)) { obsidianSlot = i; break; }
+    private int findGlowstoneSlot(Inventory inv) {
+        for (int i = 0; i < DETONATE_SLOT; i++) {
+            if (inv.getItem(i).is(Items.GLOWSTONE)) return i;
         }
-        if (obsidianSlot < 0) return;
-
-        lastObsidianAttemptMs = now;
-        savedSlot = inv.getSelectedSlot();
-        inv.setSelectedSlot(obsidianSlot);
-
-        // useItemOn syncs the new slot to the server first, then sends the place packet.
-        InteractionResult result = mc.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, hit);
-        if (result.consumesAction()) player.swing(InteractionHand.MAIN_HAND);
-
-        restoreNextTick = true; // switch back next tick (visible), then place the crystal at once
+        return -1;
     }
 
-    private static boolean isCrystalBase(Level level, BlockPos pos) {
-        BlockState state = level.getBlockState(pos);
-        return state.is(Blocks.OBSIDIAN) || state.is(Blocks.BEDROCK);
+    private void reset() {
+        stage = Stage.IDLE;
+        targetPos = null;
+        waitForPlacement = false;
+        glowstoneSlot = -1;
     }
 }
