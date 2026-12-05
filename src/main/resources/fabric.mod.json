@@ -3,7 +3,7 @@
   "id": "voxy",
   "version": "${version}",
   "name": "Voxy",
-  "description": "Lightweight client-side utility mod. Currently: Crystal feature.",
+  "description": "A Level of Detail rendering mod",
   "icon": "assets/voxy/icon.png",
   "authors": ["You"],
   "license": "MIT",
