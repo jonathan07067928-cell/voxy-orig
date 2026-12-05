@@ -1,29 +1,28 @@
 package dev.voxy;
 
+import dev.voxy.feature.AnchorFeature;
 import dev.voxy.feature.CrystalFeature;
-import dev.voxy.feature.VoxyFeature;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.client.Minecraft;
 
-import java.util.List;
-
 public final class Voxy implements ClientModInitializer {
     public static final String MOD_ID = "voxy";
 
-    /** Add future features here. Each one is self-contained. */
-    private static final List<VoxyFeature> FEATURES = List.of(
-            new CrystalFeature()
-    );
+    private final CrystalFeature crystal = new CrystalFeature();
+    private final AnchorFeature anchor = new AnchorFeature();
 
     @Override
     public void onInitializeClient() {
+        anchor.register();
         ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
     }
 
     private void onTick(Minecraft mc) {
-        for (VoxyFeature feature : FEATURES) {
-            feature.tick(mc);
+        anchor.tick(mc);
+        // Crystal never runs while an Anchor sequence is in progress.
+        if (!anchor.isBusy()) {
+            crystal.tick(mc);
         }
     }
 }
