@@ -5,7 +5,7 @@
   "name": "Voxy",
   "description": "A Level of Detail rendering mod",
   "icon": "assets/voxy/icon.png",
-  "authors": ["You"],
+  "authors": ["cortex"],
   "license": "MIT",
   "environment": "client",
   "entrypoints": {
