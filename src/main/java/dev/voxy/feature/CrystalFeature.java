@@ -40,9 +40,9 @@ public final class CrystalFeature implements VoxyFeature {
     private static final long OBSIDIAN_COOLDOWN_NS = 500_000_000L; // exactly 500ms
 
     /** Minimum ticks between two attacks (2 ticks = at most 10 per second). Raise to slow down. */
-    private static final int ATTACK_DELAY_TICKS = 2;
+    private static final int ATTACK_DELAY_TICKS = 4;
     /** Minimum ticks between two crystal placements (2 ticks = at most 10 per second). */
-    private static final int PLACE_DELAY_TICKS = 2;
+    private static final int PLACE_DELAY_TICKS = 4;
     /** After placing a crystal, wait this many ticks for it to appear before trying that block again. */
     private static final int CRYSTAL_RETRY_TICKS = 4;
     /** Normal block reach (squared); placements aimed further than this are skipped. */
