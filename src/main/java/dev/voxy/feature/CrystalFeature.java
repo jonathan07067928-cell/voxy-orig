@@ -4,6 +4,7 @@ import dev.voxy.Voxy;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
 import net.fabricmc.fabric.api.event.player.UseBlockCallback;
+import net.fabricmc.fabric.api.event.player.UseEntityCallback;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
@@ -22,6 +23,8 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.HitResult;
 
+import java.lang.reflect.Field;
+
 /**
  * Holding End Crystal + holding right-click:
  *  - crosshair on obsidian/bedrock  -> break crystal in front / place crystal
@@ -30,6 +33,8 @@ import net.minecraft.world.phys.HitResult;
  *
  * Everything is derived fresh from the crosshair each tick; no target is ever cached.
  * All actions go through the normal MultiPlayerGameMode interaction methods (real packets).
+ * Vanilla's own held right-click is held back while this module acts, so the server never
+ * receives a vanilla click and a mod click for the same action.
  */
 public final class CrystalFeature implements VoxyFeature {
     private static final long OBSIDIAN_COOLDOWN_NS = 500_000_000L; // exactly 500ms
@@ -40,6 +45,8 @@ public final class CrystalFeature implements VoxyFeature {
     private static final int PLACE_DELAY_TICKS = 2;
     /** After placing a crystal, wait this many ticks for it to appear before trying that block again. */
     private static final int CRYSTAL_RETRY_TICKS = 4;
+    /** Normal block reach (squared); placements aimed further than this are skipped. */
+    private static final double REACH_SQR = 4.5 * 4.5;
 
     private long tickCounter = 0;
 
@@ -60,19 +67,38 @@ public final class CrystalFeature implements VoxyFeature {
 
     private boolean internalUse = false; // true while WE call useItemOn
 
+    // Vanilla's private right-click repeat delay (looked up once, by name)
+    private static Field rightClickDelayField;
+    private static boolean delayLookedUp = false;
+
     /**
-     * While the Obsidian slot is selected (between our placement and the switch back),
-     * vanilla's own held right-click must not place anything. Only our own clicks pass.
+     * Vanilla's own right-click is cancelled whenever this module is the one acting:
+     *  - between our obsidian placement and the switch back (Obsidian slot selected)
+     *  - on a crystal, or on obsidian/bedrock, while holding End Crystals
+     * Only our own clicks (marked internalUse) pass.
      * The frame hook switches back and places the crystal right after the Obsidian slot was drawn.
      */
     public void register() {
         UseBlockCallback.EVENT.register((player, level, hand, hit) -> {
-            if (!Voxy.isEnabled() || !level.isClientSide() || internalUse || !restoreNextTick) {
-                return InteractionResult.PASS;
-            }
+            if (!Voxy.isEnabled() || !level.isClientSide() || internalUse) return InteractionResult.PASS;
             Minecraft mc = Minecraft.getInstance();
             if (player != mc.player || hand != InteractionHand.MAIN_HAND) return InteractionResult.PASS;
-            return InteractionResult.FAIL;
+            if (restoreNextTick) return InteractionResult.FAIL;
+            if (player.getMainHandItem().is(Items.END_CRYSTAL) && isCrystalBase(level, hit.getBlockPos())) {
+                return InteractionResult.FAIL;
+            }
+            return InteractionResult.PASS;
+        });
+
+        UseEntityCallback.EVENT.register((player, level, hand, entity, hit) -> {
+            if (!Voxy.isEnabled() || !level.isClientSide() || internalUse) return InteractionResult.PASS;
+            Minecraft mc = Minecraft.getInstance();
+            if (player != mc.player || hand != InteractionHand.MAIN_HAND) return InteractionResult.PASS;
+            if (restoreNextTick
+                    || (entity instanceof EndCrystal && player.getMainHandItem().is(Items.END_CRYSTAL))) {
+                return InteractionResult.FAIL;
+            }
+            return InteractionResult.PASS;
         });
 
         HudElementRegistry.attachElementBefore(
@@ -164,6 +190,9 @@ public final class CrystalFeature implements VoxyFeature {
         if (mc.screen != null || player.isSpectator() || !mc.options.keyUse.isDown()) return;
         if (!inv.getItem(inv.getSelectedSlot()).is(Items.END_CRYSTAL)) return;
 
+        // While we act, keep vanilla's held-right-click repeat from firing its own clicks.
+        holdBackVanillaRepeat(mc);
+
         HitResult hit = mc.hitResult;
         if (hit == null) return;
 
@@ -191,6 +220,9 @@ public final class CrystalFeature implements VoxyFeature {
     }
 
     private void placeCrystal(Minecraft mc, LocalPlayer player, BlockHitResult hit, BlockPos base) {
+        // Normal reach only.
+        if (player.getEyePosition().distanceToSqr(hit.getLocation()) > REACH_SQR) return;
+
         // Keep a steady gap between placements.
         if (tickCounter - lastPlaceTick < PLACE_DELAY_TICKS) return;
 
@@ -211,6 +243,9 @@ public final class CrystalFeature implements VoxyFeature {
 
     private void placeObsidian(Minecraft mc, LocalPlayer player, Inventory inv, BlockHitResult hit, BlockPos clicked) {
         if (tickCounter <= noObsidianThroughTick) return;
+
+        // Normal reach only.
+        if (player.getEyePosition().distanceToSqr(hit.getLocation()) > REACH_SQR) return;
 
         // Exact 500ms between attempts.
         long now = System.nanoTime();
@@ -243,7 +278,7 @@ public final class CrystalFeature implements VoxyFeature {
         restoreNextTick = true; // switch back on the next drawn frame (visible), then place the crystal
     }
 
-    /** Our own click through the normal interaction method (allowed past the guard above). */
+    /** Our own click through the normal interaction method (allowed past the guards above). */
     private void use(Minecraft mc, LocalPlayer player, BlockHitResult hit) {
         internalUse = true;
         try {
@@ -251,6 +286,27 @@ public final class CrystalFeature implements VoxyFeature {
             if (result.consumesAction()) player.swing(InteractionHand.MAIN_HAND);
         } finally {
             internalUse = false;
+        }
+    }
+
+    /** Keeps vanilla's held-right-click repeat timer above zero so it doesn't click on top of us. */
+    private static void holdBackVanillaRepeat(Minecraft mc) {
+        if (!delayLookedUp) {
+            delayLookedUp = true;
+            try {
+                Field f = Minecraft.class.getDeclaredField("rightClickDelay");
+                f.setAccessible(true);
+                rightClickDelayField = f;
+            } catch (ReflectiveOperationException ignored) {
+                // field not found: the click guards above still protect us
+            }
+        }
+        if (rightClickDelayField != null) {
+            try {
+                rightClickDelayField.setInt(mc, 4);
+            } catch (IllegalAccessException ignored) {
+                // nothing to do
+            }
         }
     }
 
