@@ -30,19 +30,29 @@ public final class Voxy implements ClientModInitializer {
     public void onInitializeClient() {
         crystal.register();
         anchor.register();
-        ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
+        // Crystal runs BEFORE vanilla handles your right-click each tick, so vanilla and the
+        // mod never both click in the same tick.
+        ClientTickEvents.START_CLIENT_TICK.register(this::onStartTick);
+        // Anchor and Hover Totem keep running after vanilla's input handling.
+        ClientTickEvents.END_CLIENT_TICK.register(this::onEndTick);
     }
 
-    private void onTick(Minecraft mc) {
+    private void onStartTick(Minecraft mc) {
         pollToggle(mc);
         if (!enabled) return; // everything is stopped while disabled
 
-        hoverTotem.tick(mc); // only does anything while your inventory screen is open
-        anchor.tick(mc);
         // Crystal never runs while an Anchor sequence is in progress.
         if (!anchor.isBusy()) {
             crystal.tick(mc);
         }
+    }
+
+    private void onEndTick(Minecraft mc) {
+        pollToggle(mc);
+        if (!enabled) return;
+
+        hoverTotem.tick(mc); // only does anything while your inventory screen is open
+        anchor.tick(mc);
     }
 
     /** NumLock press (not hold) flips the master switch. No messages of any kind. */
