@@ -14,24 +14,21 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.RespawnAnchorBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
-import net.minecraft.world.phys.HitResult;
 
 /**
  * Right-click (once per press) while holding a Respawn Anchor:
  *  1. (only if no anchor at the target) the normal vanilla click places the anchor
  *  2. switch to Glowstone and charge it once
  *  3. switch to hotbar slot 9 and detonate it (slot 9 stays selected)
- * Charge and detonate happen in the same tick. All actions use normal
- * MultiPlayerGameMode interactions (real packets, sent in order) aimed at the real crosshair target.
+ * Everything happens in the same tick as the click. All actions use normal
+ * MultiPlayerGameMode interactions (real packets, sent in order).
  */
 public final class AnchorFeature implements VoxyFeature {
     private static final int DETONATE_SLOT = 8; // hotbar slot 9
 
-    private enum Stage { IDLE, RUN }
-
-    private Stage stage = Stage.IDLE;
+    private boolean pending = false;
     private BlockPos targetPos = null;
-    private boolean waitForPlacement = false;
+    private BlockHitResult targetHit = null;
     private int glowstoneSlot = -1;
 
     private boolean downLastTick = false;
@@ -39,7 +36,7 @@ public final class AnchorFeature implements VoxyFeature {
     private boolean internalUse = false;  // true while WE call useItemOn
 
     public boolean isBusy() {
-        return stage != Stage.IDLE;
+        return pending;
     }
 
     /** Hooks the click so an existing anchor never gets a second anchor placed next to it. */
@@ -54,7 +51,7 @@ public final class AnchorFeature implements VoxyFeature {
         if (self == null || player != self || hand != InteractionHand.MAIN_HAND || internalUse) {
             return InteractionResult.PASS;
         }
-        if (stage != Stage.IDLE) return InteractionResult.FAIL; // sequence running: block other clicks
+        if (pending) return InteractionResult.FAIL; // sequence running: block other clicks
 
         // Only a fresh press, holding an anchor, nothing else going on.
         if (downLastTick || latched) return InteractionResult.PASS;
@@ -73,23 +70,25 @@ public final class AnchorFeature implements VoxyFeature {
         if (clickedState.is(Blocks.RESPAWN_ANCHOR)) {
             // Anchor already there: never place another one.
             if (itemsOk && clickedState.getValue(RespawnAnchorBlock.CHARGE) < 4) {
-                begin(gs, clicked, false);
+                begin(gs, clicked, hit);
             }
             return InteractionResult.FAIL;
         }
 
-        // No anchor yet: let the normal click place it, then continue next tick.
+        // No anchor yet: let the normal click place it, then charge/detonate in this same tick.
         if (!itemsOk) return InteractionResult.PASS;
         BlockPos placePos = clickedState.canBeReplaced() ? clicked : clicked.relative(hit.getDirection());
         if (!level.getBlockState(placePos).canBeReplaced()) return InteractionResult.PASS;
-        begin(gs, placePos, true);
+
+        // Same face point and direction the crosshair will hit on the new anchor.
+        begin(gs, placePos, new BlockHitResult(hit.getLocation(), hit.getDirection(), placePos, false));
         return InteractionResult.PASS;
     }
 
-    private void begin(int glowSlot, BlockPos pos, boolean placing) {
-        stage = Stage.RUN;
+    private void begin(int glowSlot, BlockPos pos, BlockHitResult hit) {
+        pending = true;
         targetPos = pos;
-        waitForPlacement = placing;
+        targetHit = hit;
         glowstoneSlot = glowSlot;
         latched = true;
     }
@@ -107,27 +106,15 @@ public final class AnchorFeature implements VoxyFeature {
         }
 
         if (!down) latched = false;
-        if (stage != Stage.IDLE) run(mc, player);
+        if (pending) run(mc, player);
         downLastTick = down;
     }
 
     private void run(Minecraft mc, LocalPlayer player) {
         Inventory inv = player.getInventory();
 
-        if (mc.screen != null || player.isUsingItem() || player.isSpectator()) {
-            reset();
-            return;
-        }
-
-        // Anchor was placed by the normal click this tick; the crosshair updates next tick.
-        if (waitForPlacement) {
-            waitForPlacement = false;
-            if (!mc.level.getBlockState(targetPos).is(Blocks.RESPAWN_ANCHOR)) reset();
-            return;
-        }
-
-        BlockHitResult hit = anchorHit(mc);
-        if (hit == null // looked away or anchor gone
+        if (mc.screen != null || player.isUsingItem() || player.isSpectator()
+                || !mc.level.getBlockState(targetPos).is(Blocks.RESPAWN_ANCHOR)
                 || !inv.getItem(glowstoneSlot).is(Items.GLOWSTONE)
                 || inv.getItem(DETONATE_SLOT).is(Items.GLOWSTONE)) {
             reset();
@@ -136,25 +123,13 @@ public final class AnchorFeature implements VoxyFeature {
 
         // Charge with exactly 1 Glowstone (the slot packet is sent right before the use packet).
         inv.setSelectedSlot(glowstoneSlot);
-        use(mc, player, hit);
+        use(mc, player, targetHit);
 
         // Switch to slot 9 and detonate. Slot 9 stays selected afterward.
         inv.setSelectedSlot(DETONATE_SLOT);
-        use(mc, player, hit);
+        use(mc, player, targetHit);
 
         reset();
-    }
-
-    /** The real crosshair target, only if it is still the anchor we started with. */
-    private BlockHitResult anchorHit(Minecraft mc) {
-        HitResult hit = mc.hitResult;
-        if (hit instanceof BlockHitResult blockHit
-                && blockHit.getType() == HitResult.Type.BLOCK
-                && blockHit.getBlockPos().equals(targetPos)
-                && mc.level.getBlockState(targetPos).is(Blocks.RESPAWN_ANCHOR)) {
-            return blockHit;
-        }
-        return null;
     }
 
     private void use(Minecraft mc, LocalPlayer player, BlockHitResult hit) {
@@ -175,9 +150,9 @@ public final class AnchorFeature implements VoxyFeature {
     }
 
     private void reset() {
-        stage = Stage.IDLE;
+        pending = false;
         targetPos = null;
-        waitForPlacement = false;
+        targetHit = null;
         glowstoneSlot = -1;
     }
 }
