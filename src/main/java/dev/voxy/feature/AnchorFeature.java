@@ -24,18 +24,20 @@ import net.minecraft.world.phys.HitResult;
  *    hotbar slot 9 and detonate it
  *  - already charged: skip charging, switch to hotbar slot 9 and detonate
  * Holding a Respawn Anchor with no anchor at the target still places one first (vanilla click),
- * then waits for your crosshair to be on the new anchor and runs the same sequence.
+ * then charges in the same tick and detonates on the next one.
  * Slot 9 stays selected afterward.
  *
- * Every click is sent with the REAL crosshair hit of that moment. Nothing is saved from an
- * earlier tick and no click is constructed: if you are not looking at the anchor, nothing is sent.
+ * Every click is sent with the REAL crosshair hit, calculated fresh with the game's own
+ * pick function at the moment of the click. Nothing is saved from an earlier tick and no click
+ * is constructed: if you are not looking at the anchor, nothing is sent.
  * Never starts while eating, drinking, blocking, holding End Crystals, or sneaking.
  * All packets are sent from inside the game tick, through the normal MultiPlayerGameMode methods.
  */
 public final class AnchorFeature implements VoxyFeature {
     private static final int DETONATE_SLOT = 8; // hotbar slot 9
-    private static final double REACH_SQR = 4.5 * 4.5;
-    /** Ticks to wait for the crosshair to land on a freshly placed anchor. */
+    private static final double REACH = 4.5;
+    private static final double REACH_SQR = REACH * REACH;
+    /** Ticks to keep looking for a freshly placed anchor under the crosshair (safety net). */
     private static final int PLACE_WAIT_TICKS = 3;
 
     private boolean pending = false;          // sequence running
@@ -168,7 +170,7 @@ public final class AnchorFeature implements VoxyFeature {
 
         BlockHitResult hit = anchorHit(mc, player);
         if (hit == null) {
-            // Freshly placed anchor: give the crosshair a few ticks to land on it. Otherwise stop.
+            // Safety net: the anchor may not be visible client-side yet. Otherwise stop.
             if (placing && ++waited <= PLACE_WAIT_TICKS) return;
             reset();
             return;
@@ -200,10 +202,15 @@ public final class AnchorFeature implements VoxyFeature {
         reset();
     }
 
-    /** The real crosshair hit, only if it is on our anchor right now and within reach. */
+    /**
+     * The real crosshair hit right now, calculated with the game's own pick function
+     * (the same ray the game uses for mc.hitResult), only if it is on our anchor and within reach.
+     * Because it is recalculated here, it is correct even in the same tick the anchor was placed.
+     */
     private BlockHitResult anchorHit(Minecraft mc, LocalPlayer player) {
         if (targetPos == null || mc.level == null) return null;
-        if (mc.hitResult instanceof BlockHitResult hit
+        HitResult picked = player.pick(REACH, 1.0F, false);
+        if (picked instanceof BlockHitResult hit
                 && hit.getType() == HitResult.Type.BLOCK
                 && hit.getBlockPos().equals(targetPos)
                 && mc.level.getBlockState(targetPos).is(Blocks.RESPAWN_ANCHOR)
