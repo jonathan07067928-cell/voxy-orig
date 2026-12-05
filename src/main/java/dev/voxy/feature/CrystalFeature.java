@@ -28,25 +28,42 @@ import net.minecraft.world.phys.HitResult;
  * All actions go through the normal MultiPlayerGameMode interaction methods (real packets).
  */
 public final class CrystalFeature implements VoxyFeature {
-    private static final long OBSIDIAN_COOLDOWN_MS = 500;
+    private static final long OBSIDIAN_COOLDOWN_NS = 500_000_000L; // exactly 500ms
     /** Vanilla repeats a held right-click every 4 ticks, so we use the same spacing. */
     private static final int CRYSTAL_ACTION_DELAY_TICKS = 4;
 
     private boolean restoreNextTick = false;
     private int savedSlot = -1;
-    private long lastObsidianAttemptMs = 0;
     private int crystalCooldownTicks = 0;
+
+    // Obsidian attempt tracking
+    private boolean hasObsidianAttempt = false;
+    private long lastObsidianAttemptNs = 0;
+    private BlockPos pendingObsidian = null; // block we tried to place, not yet confirmed
+    private boolean skipObsidianThisTick = false;
 
     @Override
     public void tick(Minecraft mc) {
         LocalPlayer player = mc.player;
         if (player == null || mc.level == null || mc.gameMode == null) {
             restoreNextTick = false;
+            pendingObsidian = null;
+            hasObsidianAttempt = false;
             return;
         }
         Inventory inv = player.getInventory();
 
         if (crystalCooldownTicks > 0) crystalCooldownTicks--;
+        skipObsidianThisTick = false;
+
+        // Confirm or expire the last obsidian attempt.
+        if (pendingObsidian != null) {
+            if (mc.level.getBlockState(pendingObsidian).is(Blocks.OBSIDIAN)) {
+                pendingObsidian = null; // confirmed: the block is there
+            } else if (System.nanoTime() - lastObsidianAttemptNs >= OBSIDIAN_COOLDOWN_NS) {
+                pendingObsidian = null; // never appeared: a retry is allowed
+            }
+        }
 
         // Step 2 of obsidian placement: visibly switch back to the crystals (always, even if key released).
         // Then continue below in the same tick so the crystal is placed immediately.
@@ -57,6 +74,8 @@ public final class CrystalFeature implements VoxyFeature {
             }
             savedSlot = -1;
             crystalCooldownTicks = 0; // allow the instant crystal after obsidian
+            // The crosshair may not have updated onto the new block yet: never place obsidian this tick.
+            skipObsidianThisTick = true;
         }
 
         if (mc.screen != null || player.isSpectator() || !mc.options.keyUse.isDown()) return;
@@ -101,11 +120,20 @@ public final class CrystalFeature implements VoxyFeature {
     }
 
     private void placeObsidian(Minecraft mc, LocalPlayer player, Inventory inv, BlockHitResult hit, BlockPos clicked) {
-        long now = System.currentTimeMillis();
-        if (now - lastObsidianAttemptMs < OBSIDIAN_COOLDOWN_MS) return;
+        if (skipObsidianThisTick) return;
+
+        // Exact 500ms between attempts.
+        long now = System.nanoTime();
+        if (hasObsidianAttempt && now - lastObsidianAttemptNs < OBSIDIAN_COOLDOWN_NS) return;
 
         BlockPos target = clicked.relative(hit.getDirection());
-        if (!mc.level.getBlockState(target).canBeReplaced()) return;
+        BlockState targetState = mc.level.getBlockState(target);
+
+        // Never place a second obsidian where one already exists.
+        if (targetState.is(Blocks.OBSIDIAN)) return;
+        // Still waiting to see whether our last attempt at this exact block went through.
+        if (pendingObsidian != null && pendingObsidian.equals(target)) return;
+        if (!targetState.canBeReplaced()) return;
 
         int obsidianSlot = -1;
         for (int i = 0; i < 9; i++) {
@@ -113,7 +141,9 @@ public final class CrystalFeature implements VoxyFeature {
         }
         if (obsidianSlot < 0) return;
 
-        lastObsidianAttemptMs = now;
+        hasObsidianAttempt = true;
+        lastObsidianAttemptNs = now;
+        pendingObsidian = target.immutable();
         savedSlot = inv.getSelectedSlot();
         inv.setSelectedSlot(obsidianSlot);
 
